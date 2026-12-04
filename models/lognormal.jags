@@ -1,0 +1,26 @@
+# M3: Log-normal accelerated-failure-time model with right censoring
+#   log T = x' beta + sigma * eps,  eps ~ N(0, 1)      (time in years)
+# Positive beta = LONGER survival (time ratio exp(beta)), opposite sign to the PH models.
+
+model {
+  for (i in 1:n) {
+    mu[i] <- inprod(X[i, ], beta[])
+
+    is.cens[i] ~ dinterval(t[i], cens[i])
+    t[i] ~ dlnorm(mu[i], tau)
+
+    z[i]  <- (log(time[i]) - mu[i]) / sigma
+    ll[i] <- d[i] * (-0.5 * log(2 * 3.141592653589793) - 0.5 * pow(z[i], 2) - log(sigma) - log(time[i])) +
+             (1 - d[i]) * log(1 - phi(z[i]))
+  }
+
+  for (j in 1:p) {
+    beta[j] ~ dnorm(0, beta.prec)
+  }
+  tau ~ dgamma(tau.a, tau.b)
+  sigma <- 1 / sqrt(tau)
+
+  for (j in 1:p) {
+    TR[j] <- exp(beta[j])   # time ratios
+  }
+}

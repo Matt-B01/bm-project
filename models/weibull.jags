@@ -1,0 +1,30 @@
+# M2: Weibull proportional-hazards model with right censoring
+#   h(t | x) = r * t^(r-1) * exp(x' beta)      (time in years)
+# JAGS parameterisation: dweib(r, lambda) has density r*lambda*t^(r-1)*exp(-lambda*t^r)
+# Censoring: is.cens[i] ~ dinterval(t[i], cens[i]); t[i] = NA for censored patients.
+# The same file is used for M2b (no sex effect): just drop the column from X.
+
+model {
+  for (i in 1:n) {
+    eta[i]    <- inprod(X[i, ], beta[])
+    lambda[i] <- exp(eta[i])
+
+    is.cens[i] ~ dinterval(t[i], cens[i])
+    t[i] ~ dweib(r, lambda[i])
+
+    # full log-likelihood contribution (density for deaths, survivor fn for censored)
+    # time[i] is the observed follow-up time, d[i] = 1 for death
+    ll[i] <- d[i] * (log(r) + eta[i] + (r - 1) * log(time[i])) - lambda[i] * pow(time[i], r)
+  }
+
+  # priors (hyperparameters passed as data -> prior sensitivity without new files)
+  for (j in 1:p) {
+    beta[j] ~ dnorm(0, beta.prec)
+  }
+  r ~ dgamma(r.a, r.b)
+
+  # derived quantities
+  for (j in 1:p) {
+    HR[j] <- exp(beta[j])
+  }
+}

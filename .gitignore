@@ -1,0 +1,13 @@
+# rebuilt by R/01_simulation.R, R/02_fit_models.R and quarto render
+results/
+*.rds
+report.pdf
+report_files/
+*.typ
+*.tex
+.quarto/
+
+# R / RStudio
+.Rhistory
+.RData
+.Rproj.user/

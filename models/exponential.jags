@@ -1,0 +1,22 @@
+# M1: Exponential proportional-hazards model (constant hazard) with right censoring
+#   h(t | x) = exp(x' beta)      (time in years)
+
+model {
+  for (i in 1:n) {
+    eta[i]    <- inprod(X[i, ], beta[])
+    lambda[i] <- exp(eta[i])
+
+    is.cens[i] ~ dinterval(t[i], cens[i])
+    t[i] ~ dexp(lambda[i])
+
+    ll[i] <- d[i] * eta[i] - lambda[i] * time[i]
+  }
+
+  for (j in 1:p) {
+    beta[j] ~ dnorm(0, beta.prec)
+  }
+
+  for (j in 1:p) {
+    HR[j] <- exp(beta[j])
+  }
+}

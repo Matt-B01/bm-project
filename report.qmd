@@ -1,0 +1,565 @@
+---
+title: "Bayesian parametric survival analysis of the NCCTG advanced lung cancer trial"
+subtitle: "Bayesian Modelling 2026/27, final project"
+author: "Your Name"
+date: today
+format:
+  typst:
+    toc: true
+    section-numbering: "1.1"
+    papersize: a4
+    margin:
+      x: 2.2cm
+      y: 2.2cm
+    fontsize: 10.5pt
+    fig-width: 7
+    fig-height: 4
+    keep-typ: false
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r setup}
+#| include: false
+source("R/00_packages.R")
+source("R/functions.R")
+knitr::opts_chunk$set(fig.align = "center", out.width = "90%")
+theme_set(theme_minimal(base_size = 11))
+
+sim <- readRDS("results/sim.rds")
+res <- readRDS("results/fits.rds")
+df  <- res$df
+fits <- res$fits
+w   <- fits$weibull
+fmt <- function(x, k = 2) formatC(x, format = "f", digits = k)
+kbl <- function(x, digits = 3, ...) knitr::kable(x, booktabs = TRUE, digits = digits, ...)
+
+km_df <- function(sf) {
+  s <- summary(sf, censored = TRUE)
+  strata <- if (is.null(s$strata)) "all" else sub(".*=", "", as.character(s$strata))
+  out <- data.frame(time = s$time, surv = s$surv, strata = strata, cens = s$n.censor > 0)
+  # add the starting point S(0) = 1 for every stratum
+  rbind(data.frame(time = 0, surv = 1, strata = unique(strata), cens = FALSE), out)
+}
+```
+
+# Introduction and data {#sec-data}
+
+Lung cancer is the leading cause of cancer death worldwide. For patients with advanced disease the clinically relevant question is not *whether* death occurs but *when*, and which patient characteristics shift the survival distribution. This report presents a fully Bayesian analysis of the survival of patients with advanced lung cancer, using parametric survival models with right censoring, fitted with MCMC samplers written from scratch in R.
+
+**Source.** The data come from the North Central Cancer Treatment Group (NCCTG) study of Loprinzi et al. (1994, *Journal of Clinical Oncology* 12, 601–607). The study evaluated whether patient-completed questionnaires carried prognostic information beyond the physician's assessment. The data are distributed as `lung` in the R package `survival` (Therneau, 2024).
+
+**Variables used.**
+
+| Variable | Description |
+|---|---|
+| `time` | survival time from enrolment, converted from days to **years** |
+| `status` | 1 = censored (alive at last contact), 2 = dead; recoded as $d_i = 1$ for death |
+| `sex` | 1 = male, 2 = female; recoded as the dummy `female` |
+| `age` | age in years; used as `age10` = (age − 60) / 10, i.e. effect per decade above 60 |
+| `ph.ecog` | ECOG performance score rated by the physician: 0 = fully active, 1 = restricted in strenuous activity, 2 = in bed < 50% of the day, 3 = in bed > 50% |
+
+One patient has a missing ECOG score and is excluded, and the single patient with ECOG = 3 is merged with ECOG = 2 (category "2+"). The analysis sample therefore contains $n =$ `r nrow(df)` patients, of whom `r sum(df$d)` died during follow-up and `r sum(1 - df$d)` (`r fmt(100 * mean(1 - df$d), 0)`%) were right-censored.
+
+**Censoring.** A survival time is *right-censored* when the patient is still alive at the end of follow-up: we only know that $T_i > c_i$. Ignoring censored patients, or treating their censoring time as a death time, would bias survival estimates downward. Censoring is assumed *non-informative*: given the covariates, the censoring time carries no information about the survival time. This is reasonable here because censoring is essentially administrative (end of the study).
+
+# Statistical models {#sec-models}
+
+## Likelihood with right censoring
+
+Let $t_i$ be the observed time and $d_i$ the death indicator. Under non-informative censoring, the likelihood of a parametric model with density $f$ and survivor function $S(t) = P(T > t)$ is
+$$
+L(\theta \mid \text{data}) = \prod_{i=1}^n f(t_i \mid \theta, x_i)^{d_i}\, S(t_i \mid \theta, x_i)^{1-d_i}.
+$$
+Deaths contribute the density, censored patients contribute the probability of surviving beyond their censoring time. An equivalent view treats the unobserved survival times of censored patients as **missing data**, known only to exceed $c_i$. In the BUGS language (appendix) this is written with `dinterval()`; in our log-normal sampler they are imputed at every iteration (@sec-computation).
+
+## Three competing models
+
+All models share the linear predictor
+$$
+\eta_i = \beta_0 + \beta_{\text{female}}\,\text{female}_i + \beta_{\text{age}}\,\text{age10}_i + \beta_{\text{ecog1}}\,\mathbb 1(\text{ECOG}_i = 1) + \beta_{\text{ecog2}}\,\mathbb 1(\text{ECOG}_i \ge 2),
+$$
+so the reference patient is a 60-year-old man with ECOG 0.
+
+**M1, Exponential proportional hazards.** $T_i \sim \text{Exp}(\lambda_i)$ with $\lambda_i = e^{\eta_i}$. The hazard $h(t) = \lambda_i$ is constant over time: the risk of dying does not depend on how long the patient has already survived.
+
+**M2, Weibull proportional hazards (main model).** $T_i \sim \text{Weibull}(r, \lambda_i)$ with density $f(t) = r\lambda_i t^{r-1}\exp(-\lambda_i t^r)$, $\lambda_i = e^{\eta_i}$, so
+$$
+h(t \mid x_i) = r\,t^{r-1}\, e^{\eta_i}, \qquad S(t \mid x_i) = \exp(-e^{\eta_i} t^r).
+$$
+The **shape** $r$ governs how the hazard changes over time: $r > 1$ increasing hazard (the disease progresses), $r = 1$ constant (M1 is the special case $r=1$), $r < 1$ decreasing.
+
+**M3, Log-normal accelerated failure time.** $\log T_i = \eta_i + \sigma\varepsilon_i$ with $\varepsilon_i \sim N(0,1)$. The hazard first rises and then falls. Covariates act multiplicatively on *time*: $e^{\beta_j}$ is a **time ratio**, and positive coefficients mean *longer* survival (opposite sign to M1–M2).
+
+**M2b, Weibull without sex.** M2 with $\beta_{\text{female}} = 0$, used to test the sex effect through a Bayes factor.
+
+## Role of the parameters and inferential goals
+
+In the PH models (M1, M2) $e^{\beta_j}$ is a **hazard ratio** (HR): the multiplicative change in the instantaneous risk of death for a one-unit change in the covariate, constant over time. For instance $e^{\beta_\text{female}}$ is the hazard of a woman relative to a comparable man. The intercept $\beta_0$ sets the baseline hazard level and $r$ its shape.
+
+The inferential goals are:
+
+1. estimate the hazard ratios for sex, age and ECOG performance status with credible intervals;
+2. test whether women have a lower hazard of death than men ($H_1: \beta_\text{female} < 0$), and whether the hazard increases over time ($r > 1$);
+3. predict median survival for clinically meaningful patient profiles;
+4. decide which distributional assumption (exponential, Weibull, log-normal) is best supported by the data.
+
+## Prior distributions
+
+The main analysis uses weakly informative priors:
+$$
+\beta_j \sim N(0,\, 10^2), \qquad r \sim \text{Gamma}(1, 1), \qquad \tau = \sigma^{-2} \sim \text{Gamma}(0.01, 0.01).
+$$
+On the log-hazard scale a standard deviation of 10 is very diffuse: it allows hazard ratios far beyond anything clinically plausible. The Gamma(1,1) prior on $r$ has mean 1 (the constant-hazard model) and is centred on no change in the hazard over time. Two alternative prior sets are used in @sec-sensitivity to check how much the conclusions depend on these choices.
+
+## Computation: hand-written MCMC samplers {#sec-computation}
+
+The posteriors are not available in closed form. All samplers were written directly in R (code in `R/functions.R`); the equivalent BUGS/JAGS specification of each model is given in the appendix.
+
+**Exponential and Weibull models: random-walk Metropolis.** We sample the unconstrained vector $\phi = (\beta, \log r)$, whose log posterior is the censored log-likelihood plus the log priors plus the Jacobian $\log r$ of the transformation. At each iteration a proposal $\phi^\star = \phi + \varepsilon$ with $\varepsilon \sim N(0, \tfrac{2.38^2}{k}\Sigma)$ is accepted with probability $\min\{1, \pi(\phi^\star \mid y)/\pi(\phi \mid y)\}$. The proposal covariance $\Sigma$ starts from the inverse Hessian at the posterior mode (a Laplace approximation) and is re-estimated from the chain's own history **during burn-in only** (Haario et al., 2001). After burn-in it is frozen, so the stored chain is a standard Metropolis–Hastings chain with the posterior as its invariant distribution. Updating the whole block jointly copes with the strong posterior correlation between the intercept and the shape $r$.
+
+**Log-normal model: Gibbs sampling with data augmentation.** Let $z_i = \log T_i$. For censored patients $z_i$ is missing, known only to exceed $\log c_i$. Given the completed vector $z$, the model is a normal linear regression, so every full conditional is standard:
+
+1. $z_i \mid \beta, \tau \sim N(x_i'\beta, \sigma^2)$ truncated to $(\log c_i, \infty)$ for each censored $i$, drawn by the inverse-CDF method;
+2. $\beta \mid z, \tau \sim N(V\tau X'z,\ V)$ with $V = (\tau X'X + 0.01\, I)^{-1}$ (semi-conjugate normal prior);
+3. $\tau \mid z, \beta \sim \text{Gamma}(a + n/2,\ b + \tfrac12 \sum_i (z_i - x_i'\beta)^2)$.
+
+This is the same data-augmentation idea as the Albert–Chib probit sampler and the missing-data Gibbs sampler seen in the course.
+
+# Parameter recovery on simulated data {#sec-sim}
+
+Before analysing the real data we check that the fully Bayesian procedure (model + priors + MCMC) can recover known parameters. We generated `r length(unique(sim$replicates$rep))` data sets from the Weibull PH model, keeping the **real covariate values** of the `r nrow(df)` patients and fixing the true parameters in @tbl-recovery. Censoring times were drawn from a Uniform$(0, c_{\max})$ distribution with $c_{\max} =$ `r fmt(sim$cmax)` years, tuned to give about 28% censoring as in the real data (observed average: `r fmt(100 * mean(sim$cens_rate), 0)`%). Each data set was fitted with the random-walk Metropolis sampler of @sec-computation (3 chains, 1000 burn-in and 3000 stored iterations each).
+
+```{r}
+#| label: tbl-recovery
+#| tbl-cap: "Parameter recovery over the simulated data sets: average posterior mean, bias, RMSE, average posterior sd, and frequentist coverage of the 95% credible interval."
+rec <- sim$recovery
+rec$parameter <- sub("beta_", "", rec$parameter)
+kbl(rec[, c("parameter", "truth", "mean_est", "bias", "rmse", "avg_sd", "coverage", "max_rhat")],
+    col.names = c("Parameter", "True", "Mean est.", "Bias", "RMSE", "Avg. sd", "Coverage 95%", "Max R-hat"))
+```
+
+```{r}
+#| label: fig-recovery
+#| fig-cap: "Left: posterior densities from one simulated data set, with the true values (red). Right: 95% credible intervals across replicates; red line = true value, intervals that miss it in orange."
+#| fig-height: 5
+d1 <- as.matrix(sim$detailed$fit$samples)[, names(sim$truth)]
+d1 <- tidyr::pivot_longer(as.data.frame(d1), dplyr::everything())
+tr <- data.frame(name = names(sim$truth), value = sim$truth)
+p1 <- ggplot(d1, aes(value)) + geom_density(fill = "grey80") +
+  geom_vline(data = tr, aes(xintercept = value), colour = "red") +
+  facet_wrap(~name, scales = "free", ncol = 2) + labs(x = NULL, y = NULL)
+rr <- sim$replicates
+rr$miss <- !(rr$q2.5 <= rr$truth & rr$truth <= rr$q97.5)
+p2 <- ggplot(rr, aes(rep, mean)) +
+  geom_errorbar(aes(ymin = q2.5, ymax = q97.5, colour = miss), width = 0) +
+  geom_point(size = 0.6) + geom_hline(aes(yintercept = truth), colour = "red") +
+  scale_colour_manual(values = c(`FALSE` = "grey40", `TRUE` = "darkorange"), guide = "none") +
+  facet_wrap(~parameter, scales = "free_y", ncol = 2) + labs(x = "replicate", y = NULL)
+p1 + p2
+```
+
+Posterior means are centred on the true values: every bias is below 0.04 in absolute value, far smaller than the posterior standard deviations. The average posterior sd matches the actual RMSE of the estimates, so the posterior uncertainty is honest. The empirical coverage of the 95% credible intervals ranges from `r fmt(min(rec$coverage))` to `r fmt(max(rec$coverage))`, consistent with the nominal level given the Monte Carlo error of a coverage estimated from 50 replicates (about ±0.06). With a sample of this size, about 28% censoring and weakly informative priors, the model is therefore well identified and the Bayesian procedure recovers its parameters: we can trust the estimates obtained on the real data.
+
+# Exploratory analysis {#sec-eda}
+
+```{r}
+#| label: tbl-eda
+#| tbl-cap: "Summary of the analysis sample by sex: deaths, % censored, mean age, ECOG distribution (%), and median observed time in years."
+summ <- df |>
+  dplyr::mutate(sex = ifelse(female == 1, "Female", "Male")) |>
+  dplyr::group_by(sex) |>
+  dplyr::summarise(n = dplyr::n(), deaths = sum(d), `cens.%` = 100 * mean(1 - d),
+                   age = mean(age), `ECOG0 %` = 100 * mean(ecog == "0"),
+                   `ECOG1 %` = 100 * mean(ecog == "1"), `ECOG2+ %` = 100 * mean(ecog == "2+"),
+                   `median time (y)` = median(time)) |>
+  as.data.frame()
+kbl(summ, digits = 1)
+```
+
+```{r}
+#| label: fig-km
+#| fig-cap: "Kaplan–Meier estimates of survival by sex (left) and by ECOG performance score (right). Crosses mark censored patients."
+S <- survival::Surv(df$time, df$d)
+k_sex  <- km_df(survival::survfit(S ~ ifelse(df$female == 1, "Female", "Male")))
+k_ecog <- km_df(survival::survfit(S ~ df$ecog))
+plot_km <- function(k, title) {
+  ggplot(k, aes(time, surv, colour = strata)) + geom_step() +
+    geom_point(data = k[k$cens, ], shape = 3, size = 1.2) +
+    labs(x = "years", y = "S(t)", colour = NULL, title = title) +
+    theme(legend.position = "bottom")
+}
+plot_km(k_sex, "By sex") + plot_km(k_ecog, "By ECOG score")
+```
+
+```{r}
+#| label: fig-loglog
+#| fig-cap: "log(−log Ŝ(t)) against log t by sex. Under a Weibull PH model the curves are straight and parallel; the slope estimates the shape r."
+k <- km_df(survival::survfit(S ~ ifelse(df$female == 1, "Female", "Male")))
+k <- k[k$time > 0 & k$surv < 1 & k$surv > 0, ]
+ggplot(k, aes(log(time), log(-log(surv)), colour = strata)) + geom_step() +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.4, linetype = 2) +
+  labs(x = "log(years)", y = "log(-log S(t))", colour = NULL)
+```
+
+Women survive longer than men: the Kaplan–Meier median survival is `r fmt(summary(survival::survfit(S[df$female==1] ~ 1))$table["median"])` years for women versus `r fmt(summary(survival::survfit(S[df$female==0] ~ 1))$table["median"])` for men. Survival also deteriorates clearly with worse ECOG performance status. The log(−log) curves in @fig-loglog are roughly linear and parallel, which supports the Weibull proportional-hazards assumption, with a slope slightly above 1 (hazard increasing over time).
+
+# MCMC output {#sec-mcmc}
+
+Each model was fitted with 3 chains started from over-dispersed initial values ($\beta_j \sim N(0,1)$, shape $r$ or precision $\tau \in \{0.5, 1, 2\}$). Each chain ran 2000 burn-in iterations (during which the Metropolis proposal is tuned) followed by 8000 stored iterations, giving 24,000 posterior draws. No thinning was used, since it only discards information. The Metropolis acceptance rate of the Weibull sampler was `r paste(fmt(w$acc), collapse = ", ")` in the three chains, close to the 0.23–0.30 range that is optimal for random-walk proposals in a few dimensions. We show the diagnostics for the main Weibull model.
+
+```{r}
+#| label: fig-trace
+#| fig-cap: "Trace plots of the three chains (Weibull model)."
+#| fig-height: 5
+pars <- c(grep("^beta_", colnames(w$samples[[1]]), value = TRUE), "r")
+bayesplot::color_scheme_set("mix-blue-red")
+bayesplot::mcmc_trace(w$samples, pars = pars, facet_args = list(ncol = 2))
+```
+
+```{r}
+#| label: fig-acf
+#| fig-cap: "Autocorrelation of the first chain (Weibull model)."
+#| fig-height: 3.5
+bayesplot::mcmc_acf(w$samples[1], pars = pars, lags = 30)
+```
+
+```{r}
+#| label: tbl-diag
+#| tbl-cap: "Convergence diagnostics (Weibull model): Gelman–Rubin PSRF and its upper 97.5% bound, Geweke z-score (chain 1), Heidelberger–Welch stationarity test p-value (chain 1), Raftery–Lewis dependence factor (chain 1), and effective sample size over the three chains."
+smp <- w$samples[, pars]
+gd  <- coda::gelman.diag(smp, multivariate = FALSE)$psrf
+gw  <- coda::geweke.diag(smp[[1]])$z
+hw  <- coda::heidel.diag(smp[[1]])
+rl  <- coda::raftery.diag(smp[[1]])$resmatrix
+diag_tab <- data.frame(
+  parameter = sub("beta_", "", pars),
+  psrf = gd[, 1], psrf.upper = gd[, 2], geweke.z = gw,
+  heidel.p = hw[, "pvalue"], raftery.I = rl[, "I"],
+  ESS = round(coda::effectiveSize(smp)), row.names = NULL)
+kbl(diag_tab, digits = 3)
+```
+
+```{r}
+#| label: fig-gelman
+#| fig-cap: "Running posterior means of the sex effect and the shape r in the three chains (Weibull model)."
+#| fig-height: 3.5
+rm_df <- do.call(rbind, lapply(seq_along(smp), function(k) {
+  m <- as.matrix(smp[[k]])[, c("beta_female", "r")]
+  data.frame(iter = seq_len(nrow(m)), chain = factor(k),
+             beta_female = cumsum(m[, 1]) / seq_len(nrow(m)),
+             r = cumsum(m[, 2]) / seq_len(nrow(m)))
+}))
+rm_df <- tidyr::pivot_longer(rm_df, c(beta_female, r))
+ggplot(rm_df, aes(iter, value, colour = chain)) + geom_line() +
+  facet_wrap(~name, scales = "free_y") + labs(x = "iteration", y = "running mean")
+```
+
+The three chains overlap and the running means settle on the same values, so the chains have forgotten their over-dispersed starting points. All potential scale reduction factors are essentially 1. The Geweke and Heidelberger–Welch diagnostics show no sign of non-stationarity: a single $|z|$ slightly above 2 or a single small $p$-value among six parameters is expected by chance. As usual for a random-walk sampler, autocorrelation is substantial: it dies out after about 20–30 lags, and the Raftery–Lewis dependence factors are well above 1. This is why the chains are long. Even so, every parameter has an effective sample size above 1000, so the Monte Carlo error of the posterior means is below 3% of the posterior standard deviation.
+
+The other fits behave similarly (@tbl-allfits). The log-normal Gibbs sampler mixes almost perfectly, with an effective sample size close to the number of draws: its conjugate full conditionals move all parameters at once without any rejection.
+
+```{r}
+#| label: tbl-allfits
+#| tbl-cap: "Convergence summary for every fitted model: largest PSRF, smallest effective sample size (out of 24,000 draws), and mean acceptance rate (1 for the Gibbs sampler)."
+conv <- t(sapply(c(fits, res$sens), function(f) {
+  p <- grep("^(beta_|r$|tau$)", colnames(f$samples[[1]]), value = TRUE)
+  c(max.PSRF = max(coda::gelman.diag(f$samples[, p], multivariate = FALSE)$psrf[, 1]),
+    min.ESS = round(min(coda::effectiveSize(f$samples[, p]))),
+    acceptance = mean(f$acc))
+}))
+kbl(data.frame(fit = rownames(conv), conv, row.names = NULL), digits = 3)
+```
+
+# Posterior inference {#sec-inference}
+
+## Parameter estimates
+
+```{r}
+#| label: tbl-post
+#| tbl-cap: "Posterior summaries for the Weibull PH model: log hazard ratios, shape r, and hazard ratios with 95% equal-tail and HPD intervals."
+ps <- post_summary(w$samples, c(pars, grep("^HR_", colnames(w$samples[[1]]), value = TRUE)))
+ps <- ps[ps$parameter != "HR_(Intercept)", ]
+kbl(ps, digits = 3, row.names = FALSE)
+hr <- ps[ps$parameter == "HR_female", ]
+```
+
+The posterior median hazard ratio for women is `r fmt(hr$median)` (95% credible interval `r fmt(hr$q2.5)`–`r fmt(hr$q97.5)`): at any time during follow-up, women's instantaneous risk of death is about `r fmt(100 * (1 - hr$median), 0)`% lower than that of men with the same age and performance status. Worse ECOG performance status sharply increases the hazard, while age has only a weak effect once ECOG is accounted for (its interval includes HR = 1).
+
+```{r}
+#| label: fig-hr
+#| fig-cap: "Posterior distributions of the hazard ratios (Weibull model), with 50% and 95% intervals. The dashed line marks HR = 1 (no effect)."
+#| fig-height: 3
+bayesplot::mcmc_intervals(w$samples, pars = c("HR_female", "HR_age10", "HR_ecog1", "HR_ecog2"),
+                          prob = 0.5, prob_outer = 0.95) + geom_vline(xintercept = 1, linetype = 2)
+```
+
+## Hypothesis testing
+
+```{r}
+m <- draws_matrix(w)
+p_female <- mean(m[, "beta_female"] < 0)
+p_r      <- mean(m[, "r"] > 1)
+p_age    <- mean(m[, "beta_age10"] > 0)
+p_ecog   <- mean(m[, "beta_ecog2"] > m[, "beta_ecog1"])
+bf <- res$bayes_factors
+```
+
+Posterior probabilities answer the composite hypotheses directly:
+
+| Hypothesis | Posterior probability |
+|---|---|
+| Women have a lower hazard than men, $\beta_\text{female} < 0$ | `r fmt(p_female, 4)` |
+| The hazard increases over time, $r > 1$ | `r if (p_r == 1) "> 0.9999 (every draw)" else fmt(p_r, 4)` |
+| Hazard increases with age, $\beta_\text{age} > 0$ | `r fmt(p_age, 3)` |
+| ECOG 2+ is worse than ECOG 1, $\beta_\text{ecog2} > \beta_\text{ecog1}$ | `r fmt(p_ecog, 4)` |
+
+For the **point-null** hypothesis $H_0: \beta_\text{female} = 0$ we compare M2 with M2b through the Bayes factor, computed from marginal likelihoods estimated by bridge sampling (@sec-comparison):
+$BF_{10} =$ `r fmt(exp(bf[["log_BF_sex_base"]]), 1)` ($2\log BF_{10} =$ `r fmt(2 * bf[["log_BF_sex_base"]], 1)`) under the base prior $N(0, 10^2)$, and $BF_{10} =$ `r fmt(exp(bf[["log_BF_sex_inform"]]), 1)` ($2\log BF_{10} =$ `r fmt(2 * bf[["log_BF_sex_inform"]], 1)`) under the more informative prior $N(0, 1)$. On the Kass–Raftery scale, $2\log BF$ between 2 and 6 is "positive" evidence and between 6 and 10 is "strong" evidence. The evidence for a sex effect is therefore positive under the diffuse prior and strong under the more realistic one.
+
+The large difference comes from the Bayes factor's sensitivity to the prior (Lindley's paradox). A $N(0, 10^2)$ prior on a log hazard ratio puts most of its mass on hazard ratios above 100 or below 1/100, which no clinician would consider plausible. The alternative hypothesis is then penalised for "wasting" prior mass where the likelihood is zero. The posterior probability $P(\beta_\text{female} < 0 \mid y)$ and the posterior distribution are essentially unaffected by this choice (@sec-sensitivity), while the point-null Bayes factor is not. The $N(0,1)$ prior, which still allows hazard ratios between 0.14 and 7, is the more defensible basis for the test.
+
+## Predicted median survival
+
+```{r}
+#| label: tbl-median
+#| tbl-cap: "Posterior median survival (years) for selected patient profiles, Weibull model."
+profiles <- data.frame(
+  profile = c("Man, 60, ECOG 0", "Woman, 60, ECOG 0", "Man, 70, ECOG 1", "Woman, 70, ECOG 1", "Man, 70, ECOG 2+"),
+  female = c(0, 1, 0, 1, 0), age10 = c(0, 0, 1, 1, 1),
+  ecog1 = c(0, 0, 1, 1, 0), ecog2 = c(0, 0, 0, 0, 1))
+med <- t(apply(profiles[, -1], 1, function(x) {
+  s <- median_surv(w, c(1, x))
+  c(median = median(s), low = unname(quantile(s, 0.025)), high = unname(quantile(s, 0.975)))
+}))
+kbl(cbind(profile = profiles$profile, as.data.frame(med)), digits = 2,
+    col.names = c("Profile", "Median survival", "2.5%", "97.5%"))
+```
+
+## Prior sensitivity {#sec-sensitivity}
+
+```{r}
+#| label: tbl-sens
+#| tbl-cap: "Posterior mean (95% credible interval) of the Weibull parameters under three prior sets."
+sens_fits <- list(`base: N(0,10²), Ga(1,1)` = w,
+                  `vague: N(0,100²), Ga(.01,.01)` = res$sens$vague,
+                  `informative: N(0,1), Ga(2,2)` = res$sens$inform)
+sens_tab <- sapply(sens_fits, function(f) {
+  s <- post_summary(f$samples, pars)
+  sprintf("%.2f (%.2f, %.2f)", s$mean, s$q2.5, s$q97.5)
+})
+rownames(sens_tab) <- sub("beta_", "", pars)
+kbl(sens_tab)
+```
+
+The posterior is essentially unchanged across prior sets: with `r sum(df$d)` deaths, the likelihood dominates. Only the most informative prior shrinks the coefficients slightly towards zero.
+
+# Model checking {#sec-checking}
+
+## Posterior predictive checks
+
+For each of 1000 posterior draws we simulated a replicated survival time for every patient, then applied censoring times drawn from the observed censoring distribution (reverse Kaplan–Meier estimate), so that replicated and observed data are comparable. We compare the observed Kaplan–Meier curve with the replicated ones, and compute Bayesian $p$-values $P(T(y^\text{rep}) \ge T(y) \mid y)$ for three test statistics: the KM median survival, the KM survival at 1 year, and the number of deaths in the first 6 months.
+
+```{r}
+#| label: fig-ppc
+#| fig-cap: "Posterior predictive Kaplan–Meier curves (grey band: pointwise 90% interval of 1000 replicated curves; dashed: their median) against the observed curve (black) for the three models."
+#| fig-height: 3.5
+ppc_plot <- function(pp, title) {
+  q <- apply(pp$curves, 2, quantile, c(0.05, 0.5, 0.95), na.rm = TRUE)
+  band <- data.frame(t = pp$grid, lo = q[1, ], mid = q[2, ], hi = q[3, ], obs = pp$obs_curve)
+  ggplot(band, aes(t)) + geom_ribbon(aes(ymin = lo, ymax = hi), fill = "grey80") +
+    geom_line(aes(y = mid), colour = "grey40", linetype = 2) +
+    geom_step(aes(y = obs), linewidth = 0.7) +
+    labs(title = title, x = "years", y = "S(t)") + ylim(0, 1)
+}
+ppc_plot(res$ppc$exponential, "Exponential") + ppc_plot(res$ppc$weibull, "Weibull") +
+  ppc_plot(res$ppc$lognormal, "Log-normal")
+```
+
+```{r}
+#| label: tbl-ppp
+#| tbl-cap: "Posterior predictive p-values. Values close to 0 or 1 (below 0.05 or above 0.95) indicate a feature of the data the model fails to reproduce."
+ppp <- t(sapply(res$ppc, function(p) p$pval))
+kbl(cbind(model = rownames(ppp), as.data.frame(ppp)), row.names = FALSE,
+    col.names = c("Model", "Median survival", "Survival at 1 year", "Deaths in 6 months"))
+```
+
+```{r}
+#| label: fig-ppp
+#| fig-cap: "Replicated distribution of the test statistics under the Weibull model; red line = observed value."
+#| fig-height: 2.8
+pw <- res$ppc$weibull
+st <- tidyr::pivot_longer(as.data.frame(pw$stats), dplyr::everything())
+ob <- data.frame(name = names(pw$obs), value = pw$obs)
+ggplot(st, aes(value)) + geom_histogram(bins = 30, fill = "grey70") +
+  geom_vline(data = ob, aes(xintercept = value), colour = "red") +
+  facet_wrap(~name, scales = "free") + labs(x = NULL, y = NULL)
+```
+
+The Weibull model reproduces all three features of the data: the observed statistics sit in the middle of their replicated distributions (@fig-ppp), and the observed Kaplan–Meier curve stays inside the 90% predictive band throughout follow-up. The exponential model fails the early-mortality check: $p =$ `r fmt(ppp["exponential", "deaths6m"])` for the number of deaths in the first 6 months. Because its hazard is constant, the exponential model spreads the risk evenly over time. Since the true hazard increases, this means it predicts too many early deaths (and too few late ones), visible in @fig-ppc as replicated curves that drop too fast at the start. The log-normal model shows the same tendency in a milder form ($p =$ `r fmt(ppp["lognormal", "deaths6m"])`): its hazard rises quickly and then declines, while these data call for a hazard that keeps increasing.
+
+## Cox–Snell residuals
+
+If the model is correct, the Cox–Snell residuals $e_i = H(t_i \mid \theta, x_i) = -\log S(t_i \mid \theta, x_i)$ behave like a censored sample from an Exp(1) distribution. Their Nelson–Aalen cumulative hazard should therefore lie on the 45° line. We use the posterior mean of $e_i$.
+
+```{r}
+#| label: fig-coxsnell
+#| fig-cap: "Cox–Snell residual plots: estimated cumulative hazard of the residuals against the residuals. A good fit follows the dashed 45° line."
+#| fig-height: 3.2
+cs_df <- do.call(rbind, lapply(names(res$coxsnell), function(mn) {
+  e <- res$coxsnell[[mn]]
+  sf <- survival::survfit(survival::Surv(e, df$d) ~ 1)
+  data.frame(model = mn, e = sf$time, H = -log(sf$surv))
+}))
+ggplot(cs_df[is.finite(cs_df$H), ], aes(e, H)) + geom_step() +
+  geom_abline(linetype = 2, colour = "red") + facet_wrap(~model) +
+  labs(x = "Cox–Snell residual", y = "cumulative hazard")
+```
+
+For the Weibull model the residual cumulative hazard follows the 45° line closely over almost the whole range. The deviations at the far right involve only the last few, largest residuals, where the estimate rests on very few patients. The exponential and log-normal plots bend away from the line, confirming that their hazard shapes are wrong.
+
+## Conditional predictive ordinates
+
+The conditional predictive ordinate $CPO_i = f(t_i \mid t_{-i})$ (Ntzoufras, 2010, ch. 10) measures how well observation $i$ is predicted by the model fitted to all other observations. It is estimated from the MCMC output as the harmonic mean of the likelihood contributions, $\widehat{CPO}_i = \big(\frac1M\sum_m 1/L_i(\theta^{(m)})\big)^{-1}$. Small values flag poorly predicted patients.
+
+```{r}
+#| label: fig-cpo
+#| fig-cap: "log CPO per patient under the Weibull model, against observed time; the five lowest values are labelled."
+#| fig-height: 3
+cp <- data.frame(id = seq_len(nrow(df)), time = df$time, logcpo = res$cpo$weibull,
+                 status = ifelse(df$d == 1, "death", "censored"))
+low <- cp[order(cp$logcpo)[1:5], ]
+ggplot(cp, aes(time, logcpo, colour = status)) + geom_point(size = 1) +
+  geom_text(data = low, aes(label = id), vjust = -0.7, size = 3, show.legend = FALSE) +
+  labs(x = "observed time (years)", y = "log CPO", colour = NULL)
+```
+
+```{r}
+#| label: tbl-lowcpo
+#| tbl-cap: "The five patients with the lowest CPO under the Weibull model."
+lo <- order(res$cpo$weibull)[1:5]
+kbl(data.frame(patient = lo, `log CPO` = res$cpo$weibull[lo], `time (y)` = df$time[lo],
+               status = ifelse(df$d[lo] == 1, "death", "censored"),
+               sex = ifelse(df$female[lo] == 1, "F", "M"), age = df$age[lo], ECOG = df$ecog[lo],
+               check.names = FALSE), digits = 2)
+```
+
+The least well predicted patients are all **long survivors with an unfavourable profile**: men, mostly with ECOG 1 or 2+, who lived (or were still alive) more than two years after enrolment, although the model's predicted median survival for such profiles is about one year or less (@tbl-median). They are plausible rather than erroneous observations: advanced lung cancer has a small group of long-term survivors that a unimodal parametric model cannot fully capture. Their log CPO values (above −5.2) are not extreme enough to dominate the fit. The posterior estimates are also almost identical to those of the Cox model, which makes no assumption about the shape of the baseline hazard (@sec-freq).
+
+# Model comparison {#sec-comparison}
+
+The deviance $D(\theta) = -2\sum_i \log L_i(\theta)$ is computed from the **full censored-data log-likelihood**, with $\log L_i = d_i \log f(t_i) + (1-d_i)\log S(t_i)$, evaluated at every stored iteration. This is not what a default WinBUGS/JAGS DIC would give: those programs compute the deviance only over observed stochastic nodes, so with the `dinterval()` formulation they would leave out the survivor-function contribution $S(c_i)$ of censored patients. From $D$ we obtain
+$$
+DIC = \bar D + p_D, \qquad p_D = \bar D - D(\bar\theta), \qquad p_V = \tfrac12 \operatorname{Var}(D),
+$$
+along with WAIC, LOO-IC (`loo` package), and the log pseudo-marginal likelihood $LPML = \sum_i \log CPO_i$. The log marginal likelihood $\log m(y) = \log\int L(\theta)\pi(\theta)\,d\theta$ (Ntzoufras, 2010, ch. 11) was estimated in two independent ways: by **bridge sampling** (`bridgesampling` package, Gronau et al. 2017) from the MCMC draws, and by the **Laplace approximation** $\log m(y) \approx \log \pi(\hat\phi \mid y)_{\text{unnorm}} + \tfrac k2 \log 2\pi + \tfrac12 \log|\hat\Sigma|$ at the posterior mode (available for the Metropolis-based models, where the mode is computed anyway).
+
+```{r}
+#| label: tbl-comp
+#| tbl-cap: "Model comparison. Lower DIC/WAIC/LOOIC and higher LPML / log marginal likelihood are better."
+cmp <- res$comparison
+cmp$logML_Laplace <- sapply(fits[cmp$model], function(f) f$laplace)
+names(cmp)[names(cmp) == "logML"] <- "logML_bridge"
+kbl(cmp, digits = 1, row.names = FALSE)
+```
+
+```{r}
+bfm <- res$bayes_factors
+```
+
+All criteria give the same ranking: **Weibull ≻ Weibull without sex ≻ exponential ≻ log-normal**.
+
+- **Weibull vs exponential.** The Weibull model clearly beats the exponential, with a DIC difference of `r fmt(cmp$DIC[cmp$model == "exponential"] - cmp$DIC[cmp$model == "weibull"], 1)` (well above the threshold of about 5 discussed in the course) and $\log BF =$ `r fmt(bfm[["log_BF_weibull_vs_exponential"]], 1)`. The constant-hazard assumption is rejected, consistent with $P(r > 1 \mid y) > 0.9999$.
+- **Log-normal.** The log-normal model is the worst of all, even behind the exponential ($\log BF_{\text{Weibull vs log-normal}} =$ `r fmt(bfm[["log_BF_weibull_vs_lognormal"]], 1)`). Its rise-then-fall hazard is the wrong shape for these patients, as the predictive checks of @sec-checking already showed.
+- **Sex effect.** Dropping sex (M2b) worsens every criterion.
+- **Effective number of parameters.** $p_D$ and $p_V$ match the actual number of parameters (5 or 6), as expected for a non-hierarchical model whose likelihood dominates the prior.
+- **Marginal likelihood estimates.** The Laplace and bridge-sampling estimates agree to the first decimal, which validates both.
+- **WAIC.** `loo` flags two observations with a large WAIC penalty term. These are the long survivors identified by CPO, and for them LOO-IC is the more reliable criterion. It gives the same conclusions.
+
+# Comparison with frequentist inference {#sec-freq}
+
+The same models were fitted by maximum likelihood with `survreg` (parametric) and with the semi-parametric Cox model (`coxph`), which estimates hazard ratios without any assumption on the baseline hazard. `survreg` uses the AFT parameterisation $\log T = \alpha + x'\gamma + \sigma W$. For the Weibull, the PH coefficients are $\beta = -\gamma/\sigma$ and the shape is $r = 1/\sigma$, with standard errors obtained by the delta method.
+
+```{r}
+#| label: tbl-freq
+#| tbl-cap: "Weibull PH model: Bayesian posterior mean and 95% credible interval, versus MLE (survreg, delta-method 95% CI) and the Cox partial-likelihood estimate."
+bay <- post_summary(w$samples, pars)
+wf  <- res$freq_ph$weibull
+cx  <- summary(res$freq$cox)$coefficients
+ci_cx <- confint(res$freq$cox)
+fr <- data.frame(
+  parameter = sub("beta_", "", pars),
+  Bayes = sprintf("%.3f (%.3f, %.3f)", bay$mean, bay$q2.5, bay$q97.5),
+  MLE   = sprintf("%.3f (%.3f, %.3f)", wf$est, wf$low, wf$high),
+  Cox   = c("–", sprintf("%.3f (%.3f, %.3f)", cx[, "coef"], ci_cx[, 1], ci_cx[, 2]), "–"))
+kbl(fr, col.names = c("Parameter", "Bayes (Weibull)", "MLE (Weibull)", "Cox PH"))
+```
+
+```{r}
+#| label: fig-freq
+#| fig-cap: "Bayesian posterior densities (Weibull) with the MLE (red) and normal-approximation likelihood (dashed)."
+#| fig-height: 4
+dens <- tidyr::pivot_longer(as.data.frame(as.matrix(w$samples)[, pars]), dplyr::everything())
+wf$name <- pars
+grid_df <- do.call(rbind, lapply(seq_along(pars), function(j) {
+  x <- seq(wf$est[j] - 4 * wf$se[j], wf$est[j] + 4 * wf$se[j], length.out = 200)
+  data.frame(name = pars[j], x = x, y = dnorm(x, wf$est[j], wf$se[j]))
+}))
+ggplot(dens, aes(value)) + geom_density(fill = "grey80") +
+  geom_line(data = grid_df, aes(x, y), linetype = 2) +
+  geom_vline(data = wf, aes(xintercept = est), colour = "red") +
+  facet_wrap(~name, scales = "free", ncol = 3) + labs(x = NULL, y = NULL)
+```
+
+With weakly informative priors and `r sum(df$d)` deaths, Bayesian and maximum-likelihood estimates practically coincide, and the credible intervals are close to the confidence intervals. The Weibull estimates are also very close to the Cox estimates, a further sign that the Weibull baseline hazard is adequate. The differences lie in interpretation and in what can be computed. The Bayesian analysis gives direct probability statements ($P(\beta_\text{female} < 0 \mid y)$), exact finite-sample uncertainty for any function of the parameters (the median survival of @tbl-median, which needs no delta method), and predictive distributions that propagate parameter uncertainty, rather than plug-in estimates.
+
+# Discussion and conclusions {#sec-discussion}
+
+- **Findings.** In patients with advanced lung cancer from the NCCTG trial, sex and physician-rated performance status are the main prognostic factors. Women have a markedly lower hazard of death than men (HR ≈ `r fmt(hr$median)`), and patients with ECOG 2+ have a hazard several times that of fully active patients. Age adds little once performance status is known.
+- **Shape of the hazard.** The Weibull shape is $r \approx$ `r fmt(mean(m[, "r"]))` and exceeds 1 with posterior probability above 0.9999: the risk of death keeps increasing during follow-up. Both the constant hazard of the exponential model and the rise-then-fall hazard of the log-normal model are therefore inadequate. Every comparison criterion (DIC, WAIC, LOO, LPML, marginal likelihood) prefers the Weibull.
+- **Model adequacy.** Posterior predictive checks and Cox–Snell residuals show that the Weibull model reproduces the observed survival curve and key summary statistics. The exponential model does not: it over-predicts early deaths. The patients the model predicts least well are a few long-term survivors with a poor profile.
+- **Methodological points.**
+  - The simulation study confirmed that the parameters are recoverable with this sample size and censoring rate.
+  - The MCMC samplers were hand-written: random-walk Metropolis for the PH models, Gibbs sampling with data augmentation of the censored times for the log-normal model. All chains converged.
+  - The deviance must use the full censored-data likelihood.
+  - Bayes factors for point-null hypotheses are sensitive to the prior scale; posterior estimates are not.
+- **Limitations and extensions.** Possible extensions include using additional covariates (Karnofsky scores, weight loss, whose missing values could be imputed in the MCMC), relaxing the proportional-hazards assumption (e.g. a piecewise-constant hazard), and adding institution-level random effects (a hierarchical frailty model).
+
+# References {.unnumbered}
+
+- Loprinzi, C. L. et al. (1994). Prospective evaluation of prognostic variables from patient-completed questionnaires. *Journal of Clinical Oncology*, 12(3), 601–607.
+- Ntzoufras, I. (2010). *Bayesian Modeling Using WinBUGS*. Wiley.
+- Hoff, P. D. (2009). *A First Course in Bayesian Statistical Methods*. Springer.
+- Gelman, A., Meng, X.-L., Stern, H. (1996). Posterior predictive assessment of model fitness via realized discrepancies. *Statistica Sinica*, 6, 733–807.
+- Gronau, Q. F. et al. (2017). A tutorial on bridge sampling. *Journal of Mathematical Psychology*, 81, 80–97.
+- Haario, H., Saksman, E., Tamminen, J. (2001). An adaptive Metropolis algorithm. *Bernoulli*, 7(2), 223–242.
+- Albert, J. H., Chib, S. (1993). Bayesian analysis of binary and polychotomous response data. *JASA*, 88, 669–679.
+- Plummer, M. (2003). JAGS: A program for analysis of Bayesian graphical models using Gibbs sampling.
+- Therneau, T. M. (2024). *A Package for Survival Analysis in R*. R package `survival`.
+
+# Appendix A: MCMC sampler code {.unnumbered}
+
+The samplers used for every result in this report (from `R/functions.R`).
+
+```{r}
+#| echo: false
+#| comment: ""
+src <- readLines("R/functions.R")
+from <- grep("^log_post_phi <- function", src) - 1
+to   <- grep("^fit_mcmc <- function", src) - 4
+cat(src[from:to], sep = "\n")
+```
+
+# Appendix B: equivalent BUGS / JAGS specification {.unnumbered}
+
+The same models written in the BUGS language. Right censoring is written with `dinterval()`, and the full log-likelihood contribution of each patient is monitored as `ll[i]`.
+
+```{r}
+#| echo: false
+#| comment: ""
+for (f in c("models/weibull.jags", "models/exponential.jags", "models/lognormal.jags")) {
+  cat("##", f, "\n"); cat(readLines(f), sep = "\n"); cat("\n")
+}
+```
