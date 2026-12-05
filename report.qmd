@@ -30,6 +30,7 @@ theme_set(theme_minimal(base_size = 11))
 
 sim <- readRDS("results/sim.rds")
 res <- readRDS("results/fits.rds")
+mdat <- readRDS("results/missing.rds")
 df  <- res$df
 fits <- res$fits
 w   <- fits$weibull
@@ -515,6 +516,88 @@ ggplot(dens, aes(value)) + geom_density(fill = "grey80") +
 
 With weakly informative priors and `r sum(df$d)` deaths, Bayesian and maximum-likelihood estimates practically coincide, and the credible intervals are close to the confidence intervals. The Weibull estimates are also very close to the Cox estimates, a further sign that the Weibull baseline hazard is adequate. The differences lie in interpretation and in what can be computed. The Bayesian analysis gives direct probability statements ($P(\beta_\text{female} < 0 \mid y)$), exact finite-sample uncertainty for any function of the parameters (the median survival of @tbl-median, which needs no delta method), and predictive distributions that propagate parameter uncertainty, rather than plug-in estimates.
 
+# Extension: a covariate with missing values {#sec-missing}
+
+```{r}
+imp <- mdat$imp; ccf <- mdat$cc; mis <- mdat$mis
+mi  <- as.matrix(imp$samples)
+```
+
+Weight loss in the six months before enrolment (`wt.loss`, in pounds) is a known sign of cancer cachexia and a natural candidate prognostic factor. It is **missing for `r length(mis)` of the `r nrow(df)` patients**. The usual default in software, a **complete-case analysis**, drops those patients. Here that would be costly: `r sum(df$d[mis])` of the `r length(mis)` died, so dropping them throws away `r sum(df$d[mis])` of the `r sum(df$d)` events, the units of information in a survival analysis. Following the course's treatment of missing data, we instead treat the missing values as **unknown quantities and impute them inside the MCMC sampler**.
+
+## Model and sampler
+
+We add $\text{wt10}_i = \text{wt.loss}_i / 10$ (HR per 10 lb) to the Weibull PH model M2. For the covariate we specify an **imputation model**
+$$
+\text{wt10}_i \mid z_i \sim N(z_i'\gamma,\ \tau_w^{-1}), \qquad z_i = (1, \text{female}_i, \text{age10}_i, \mathbb 1(\text{ECOG}_i=1), \mathbb 1(\text{ECOG}_i \ge 2)),
+$$
+with $\gamma_j \sim N(0, 10^2)$ and $\tau_w \sim \text{Gamma}(0.01, 0.01)$. This assumes the data are **missing at random (MAR)**: whether weight loss was recorded may depend on sex, age and ECOG, but not on the unrecorded value itself. This is weaker than MCAR, under which complete-case analysis would be unbiased but still wasteful. Observed values are data for this model, missing ones are parameters. The joint posterior is
+$$
+\pi(\beta, r, \gamma, \tau_w, w_{\text{mis}} \mid y, w_{\text{obs}}) \propto \prod_{i} L_i(\beta, r \mid t_i, d_i, x_i, w_i)\ \prod_i N(w_i \mid z_i'\gamma, \tau_w^{-1})\ \pi(\beta)\,\pi(r)\,\pi(\gamma)\,\pi(\tau_w).
+$$
+
+We sample it with a **Metropolis-within-Gibbs** scheme, cycling through four blocks:
+
+1. $(\beta, \log r) \mid$ completed data: the block random-walk Metropolis step of @sec-computation;
+2. each missing $w_i \mid$ rest: Metropolis–Hastings with an **independence proposal** drawn from the imputation model, $w_i^\star \sim N(z_i'\gamma, \tau_w^{-1})$. The proposal density cancels with the imputation-model factor, so the acceptance probability is simply $\min\{1, L_i(w_i^\star)/L_i(w_i)\}$: how much better the proposed value explains patient $i$'s survival time;
+3. $\gamma \mid w, \tau_w \sim N(V\tau_w Z'w, V)$ with $V = (\tau_w Z'Z + 0.01\,I)^{-1}$, the semi-conjugate normal update;
+4. $\tau_w \mid w, \gamma \sim \text{Gamma}(0.01 + n/2,\ 0.01 + \tfrac12\sum_i (w_i - z_i'\gamma)^2)$.
+
+The missing values flow both ways. The survival model is fitted to the completed data, and each imputation is informed by the patient's covariates (through $\gamma$) and by their survival time (through the acceptance step). The sampler used 3 chains of 2000 burn-in plus 8000 iterations. Every monitored quantity has $\hat R \le$ `r fmt(max(coda::gelman.diag(imp$samples[, grep("^(beta_|r$|gamma_|sigma_w|wt10_mis)", colnames(imp$samples[[1]]))], multivariate = FALSE)$psrf[, 1]), 3)`, and the effective sample size is at least `r round(min(coda::effectiveSize(imp$samples[, grep("^(beta_|r$|gamma_|sigma_w|wt10_mis)", colnames(imp$samples[[1]]))])))`. The acceptance rates are `r fmt(mean(imp$acc[, "phi"]))` for the survival block and `r fmt(mean(imp$acc[, "w"]))` for the imputations. The second is high because one survival time carries little information about one patient's weight loss, so the imputation model is already an excellent proposal.
+
+## Results
+
+```{r}
+#| label: tbl-missing
+#| tbl-cap: "Weibull PH model, posterior mean (95% credible interval), under three ways of handling weight loss: main model without weight loss (all patients), complete-case analysis with weight loss (patients with a missing value dropped), and imputation inside the sampler (all patients)."
+pm <- c("beta_female", "beta_age10", "beta_ecog1", "beta_ecog2", "beta_wt10", "r")
+cell <- function(f, p) {
+  if (!p %in% colnames(f$samples[[1]])) return("–")
+  x <- as.matrix(f$samples)[, p]
+  sprintf("%.3f (%.3f, %.3f)", mean(x), quantile(x, 0.025), quantile(x, 0.975))
+}
+mt <- data.frame(
+  parameter = sub("beta_", "", pm),
+  main  = sapply(pm, cell, f = w),
+  cc    = sapply(pm, cell, f = ccf),
+  imp   = sapply(pm, cell, f = imp), row.names = NULL)
+kbl(mt, col.names = c("Parameter",
+                      sprintf("No weight loss (n = %d)", nrow(df)),
+                      sprintf("Complete case (n = %d)", mdat$n_cc),
+                      sprintf("Imputation (n = %d)", nrow(df))))
+```
+
+```{r}
+#| label: fig-missing
+#| fig-cap: "Left: observed weight loss (grey histogram) and the pooled posterior draws of the 14 imputed values (red density). Right: posterior median and 95% interval of each imputed value (lb), with the patient's status; the dashed line is the observed mean."
+#| fig-height: 3.6
+obs_w <- data.frame(w = df$wt.loss[-mis])
+imp_w <- data.frame(w = 10 * as.vector(mi[, grep("^wt10_mis", colnames(mi))]))
+p_left <- ggplot(obs_w, aes(w)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 25, fill = "grey75") +
+  geom_density(data = imp_w, colour = "red", linewidth = 0.7) +
+  labs(x = "weight loss (lb)", y = "density")
+iw <- post_summary(imp$samples, grep("^wt10_mis", colnames(mi), value = TRUE))
+iw <- data.frame(patient = factor(mis, levels = mis),
+                 med = 10 * iw$median, lo = 10 * iw$q2.5, hi = 10 * iw$q97.5,
+                 status = ifelse(df$d[mis] == 1, "death", "censored"))
+p_right <- ggplot(iw, aes(med, patient, colour = status)) +
+  geom_vline(xintercept = mean(obs_w$w), linetype = 2) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0, orientation = "y") + geom_point() +
+  labs(x = "imputed weight loss (lb)", y = "patient", colour = NULL)
+p_left + p_right
+```
+
+```{r}
+hw <- mi[, "HR_wt10"]
+gm <- post_summary(imp$samples, grep("^gamma_", colnames(mi), value = TRUE))
+```
+
+- **Weight loss.** Its effect is weak and uncertain: HR = `r fmt(median(hw))` per 10 lb (95% CrI `r fmt(quantile(hw, 0.025))`–`r fmt(quantile(hw, 0.975))`), with $P(\beta_\text{wt10} < 0 \mid y) =$ `r fmt(mean(mi[, "beta_wt10"] < 0))`. Once sex, age and above all ECOG are known, the self-reported weight loss adds essentially no prognostic information. The imputation model explains why: weight loss is strongly associated with ECOG (posterior mean of $\gamma_{\text{ecog2}}$: `r fmt(10 * gm$mean[gm$parameter == "gamma_ecog2"], 1)` lb more weight loss for ECOG 2+ than ECOG 0), so ECOG already carries most of what weight loss would tell us.
+- **Complete case vs imputation.** The complete-case analysis drops `r length(mis)` patients and `r sum(df$d[mis])` deaths. Its estimates differ somewhat from the imputation analysis (most for age: `r cell(ccf, "beta_age10")` vs `r cell(imp, "beta_age10")`), and its credible intervals are slightly wider for every coefficient, because it uses fewer events. With imputation every patient and every death is used. Here the differences are modest, because only `r fmt(100 * length(mis) / nrow(df), 0)`% of the values are missing. With more missingness, or with missingness related to the outcome, complete-case analysis can be noticeably less efficient and biased.
+- **Adjusting for weight loss** increases the ECOG coefficients in *both* analyses compared with the main model (ECOG 2+: about 1.01–1.02 vs `r fmt(mean(as.matrix(w$samples)[, "beta_ecog2"]))`). Weight loss and ECOG are positively associated while weight loss has a (weak) negative coefficient, so leaving weight loss out slightly masks the ECOG effect. This is a confounding adjustment, not an artefact of the imputation.
+- **The imputed values themselves** (@fig-missing) have wide posteriors (sd ≈ `r fmt(mean(iw$hi - iw$lo) / (2 * 1.96), 1)` lb). Their spread reflects the variability of weight loss among similar patients ($\sigma_w \approx$ `r fmt(10 * mean(mi[, "sigma_w"]), 1)` lb). The pooled imputations reproduce the shape of the observed distribution (left panel). This uncertainty is carried through to every posterior summary, unlike a single mean imputation, which would treat the guesses as known and understate the uncertainty.
+
 # Discussion and conclusions {#sec-discussion}
 
 - **Findings.** In patients with advanced lung cancer from the NCCTG trial, sex and physician-rated performance status are the main prognostic factors. Women have a markedly lower hazard of death than men (HR ≈ `r fmt(hr$median)`), and patients with ECOG 2+ have a hazard several times that of fully active patients. Age adds little once performance status is known.
@@ -525,7 +608,12 @@ With weakly informative priors and `r sum(df$d)` deaths, Bayesian and maximum-li
   - The MCMC samplers were hand-written: random-walk Metropolis for the PH models, Gibbs sampling with data augmentation of the censored times for the log-normal model. All chains converged.
   - The deviance must use the full censored-data likelihood.
   - Bayes factors for point-null hypotheses are sensitive to the prior scale; posterior estimates are not.
-- **Limitations and extensions.** Possible extensions include using additional covariates (Karnofsky scores, weight loss, whose missing values could be imputed in the MCMC), relaxing the proportional-hazards assumption (e.g. a piecewise-constant hazard), and adding institution-level random effects (a hierarchical frailty model).
+- **Missing data.** Imputing the missing weight-loss values inside the sampler (@sec-missing) keeps every patient and every death, and propagates the uncertainty about the missing values. Weight loss turns out to add little once ECOG is known.
+- **Limitations and extensions.** Possible extensions include:
+  - using additional covariates (Karnofsky scores, calorie intake, which has many more missing values)
+  - relaxing the proportional-hazards assumption (e.g. a piecewise-constant hazard)
+  - adding institution-level random effects (a hierarchical frailty model)
+  - modelling missingness that is not at random (MNAR), as a sensitivity analysis
 
 # References {.unnumbered}
 
@@ -549,6 +637,16 @@ The samplers used for every result in this report (from `R/functions.R`).
 src <- readLines("R/functions.R")
 from <- grep("^log_post_phi <- function", src) - 1
 to   <- grep("^fit_mcmc <- function", src) - 4
+cat(src[from:to], sep = "\n")
+```
+
+The Metropolis-within-Gibbs sampler with imputation of the missing weight loss (@sec-missing):
+
+```{r}
+#| echo: false
+#| comment: ""
+from <- grep("^ll_weibull_i <- function", src)
+to   <- grep("^#' Weibull PH model with weight loss", src) - 2
 cat(src[from:to], sep = "\n")
 ```
 

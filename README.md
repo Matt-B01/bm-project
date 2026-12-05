@@ -9,6 +9,7 @@ Run everything from this folder (R 4.6 and Quarto 1.11; no JAGS and no LaTeX nee
 ```
 Rscript R/01_simulation.R     # parameter-recovery study      -> results/sim.rds   (~2 min)
 Rscript R/02_fit_models.R     # all fits, comparison, checks  -> results/fits.rds  (~3 min)
+Rscript R/03_missing_data.R   # weight loss with imputation   -> results/missing.rds (~1 min)
 quarto render report.qmd      # report.pdf (Typst engine)
 ```
 
@@ -22,6 +23,7 @@ If Quarto can't find R, set `QUARTO_R` to the folder that contains `Rscript.exe`
 | `R/functions.R` | data preparation, MCMC samplers (random-walk Metropolis; Gibbs with data augmentation), DIC/WAIC/LOO/CPO, bridge sampling, posterior predictive checks, Cox–Snell residuals, frequentist helpers |
 | `R/01_simulation.R` | step 3 of the guidelines: recovering parameters from simulated data |
 | `R/02_fit_models.R` | fits on the real data and every quantity used in the report |
+| `R/03_missing_data.R` | extension: weight loss as a covariate, its missing values imputed inside a Metropolis-within-Gibbs sampler, compared with a complete-case analysis |
 | `models/*.jags` | equivalent BUGS/JAGS specification of each model (documentation; not run) |
 | `report.qmd` | the written report |
 

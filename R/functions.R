@@ -471,3 +471,109 @@ numDeriv_jac <- function(f, x, h = 1e-6) {
   f0 <- f(x)
   sapply(seq_along(x), function(j) { xj <- x; xj[j] <- xj[j] + h; (f(xj) - f0) / h })
 }
+
+# ---------------------------------------------------------------------------
+# 9. Missing covariate: weight loss imputed inside the sampler
+# ---------------------------------------------------------------------------
+#
+# Weibull PH model with the extra covariate wt10 = weight loss / 10 lb, which is
+# missing for some patients. The missing values are treated as unknown
+# quantities with the imputation model (missing at random given z_i)
+#     wt10_i | z_i ~ N(z_i' gamma, 1 / tau_w),   z_i = (1, female, age10, ecog1, ecog2)
+# One iteration of the Metropolis-within-Gibbs sampler:
+#   1. phi = (beta, log r) | completed data   block random-walk Metropolis
+#   2. wt10_i, i missing   | rest             Metropolis-Hastings with an independence
+#        proposal drawn from the imputation model N(z_i' gamma, 1/tau_w); the
+#        imputation density cancels, so the acceptance ratio is the ratio of the
+#        patient's survival-likelihood contributions
+#   3. gamma | wt10, tau_w                    normal (conjugate)
+#   4. tau_w | wt10, gamma                    Gamma  (conjugate)
+
+ll_weibull_i <- function(eta, r, time, d) d * (log(r) + eta + (r - 1) * log(time)) - exp(eta) * time^r
+
+impute_chain <- function(X, Z, mis, time, d, prior, phi0, Sigma, n.burn, n.iter,
+                         gamma.prec = 0.01, tw.a = 0.01, tw.b = 0.01, adapt_every = 100) {
+  n <- nrow(X); p <- ncol(X); k <- p + 1; q <- ncol(Z); jw <- p   # wt10 = last column of X
+  nm <- length(mis)
+  lpost <- function(phi) log_post_phi(phi, "weibull", X, time, d, prior)
+  sc <- 2.38^2 / k
+  L <- chol(sc * Sigma)
+  w <- X[, jw]
+  ZtZ <- crossprod(Z); G0 <- diag(gamma.prec, q)
+  gamma <- rep(0, q); tau_w <- 1
+  phi <- phi0; lp <- lpost(phi)
+  burn <- matrix(NA_real_, n.burn, k)
+  out  <- matrix(NA_real_, n.iter, k + q + 1 + nm)
+  acc  <- c(phi = 0, w = 0)
+  for (it in seq_len(n.burn + n.iter)) {
+    # 1. survival parameters given the completed covariates
+    prop <- phi + drop(rnorm(k) %*% L)
+    lp_prop <- lpost(prop)
+    if (is.finite(lp_prop) && log(runif(1)) < lp_prop - lp) {
+      phi <- prop; lp <- lp_prop
+      if (it > n.burn) acc["phi"] <- acc["phi"] + 1
+    }
+    beta <- phi[1:p]; r <- exp(phi[k])
+    # 2. missing weight loss: independence proposal from the imputation model
+    mu_w   <- drop(Z[mis, , drop = FALSE] %*% gamma)
+    w_prop <- rnorm(nm, mu_w, 1 / sqrt(tau_w))
+    eta0   <- drop(X[mis, -jw, drop = FALSE] %*% beta[-jw])
+    l_cur  <- ll_weibull_i(eta0 + beta[jw] * w[mis], r, time[mis], d[mis])
+    l_prop <- ll_weibull_i(eta0 + beta[jw] * w_prop, r, time[mis], d[mis])
+    a <- log(runif(nm)) < l_prop - l_cur
+    w[mis[a]] <- w_prop[a]
+    if (it > n.burn) acc["w"] <- acc["w"] + mean(a)
+    X[, jw] <- w
+    lp <- lpost(phi)                    # the completed data changed
+    # 3. gamma | w, tau_w ~ N(V tau_w Z'w, V),  V = (tau_w Z'Z + G0)^-1
+    V <- chol2inv(chol(tau_w * ZtZ + G0))
+    gamma <- drop(V %*% (tau_w * crossprod(Z, w)) + t(chol(V)) %*% rnorm(q))
+    # 4. tau_w | w, gamma ~ Gamma(a + n/2, b + SSR/2)
+    res <- w - drop(Z %*% gamma)
+    tau_w <- rgamma(1, tw.a + n / 2, tw.b + sum(res^2) / 2)
+
+    if (it <= n.burn) {
+      burn[it, ] <- phi
+      if (it >= 500 && it %% adapt_every == 0) {
+        S <- cov(burn[(it %/% 2):it, , drop = FALSE])
+        if (all(diag(S) > 0)) L <- chol(sc * S + 1e-8 * diag(k))
+      }
+    } else {
+      out[it - n.burn, ] <- c(beta, r, gamma, 1 / sqrt(tau_w), w[mis])
+    }
+  }
+  list(draws = out, acc = acc / c(n.iter, n.iter))
+}
+
+#' Weibull PH model with weight loss, missing values imputed inside the sampler.
+fit_impute <- function(df, prior = prior_sets$base, n.chains = 3, n.burn = 2000,
+                       n.iter = 8000, seed = 2026, quiet = FALSE) {
+  Z <- make_X(df)
+  X <- cbind(Z, wt10 = df$wt.loss / 10)
+  mis <- which(is.na(X[, "wt10"]))
+  wbar <- mean(X[, "wt10"], na.rm = TRUE)
+  p <- ncol(X); k <- p + 1
+  # proposal covariance for phi: inverse Hessian at the mode with mean-imputed data
+  Xm <- X; Xm[mis, "wt10"] <- wbar
+  opt <- optim(rep(0, k), function(phi) -log_post_phi(phi, "weibull", Xm, df$time, df$d, prior),
+               method = "BFGS", hessian = TRUE, control = list(maxit = 2000, reltol = 1e-12))
+  Sigma <- solve(opt$hessian)
+  chains <- lapply(seq_len(n.chains), function(ch) {
+    set.seed(seed + ch)
+    if (!quiet) cat(sprintf("  imputation model: chain %d\n", ch))
+    X0 <- X
+    X0[mis, "wt10"] <- rnorm(length(mis), wbar, 2)      # dispersed starting imputations
+    phi0 <- c(rnorm(p, 0, 1), log(c(0.5, 1, 2, 0.75, 1.5)[ch]))
+    impute_chain(X0, Z, mis, df$time, df$d, prior, phi0, Sigma, n.burn, n.iter)
+  })
+  nm <- c(paste0("beta_", colnames(X)), "r", paste0("gamma_", colnames(Z)), "sigma_w",
+          paste0("wt10_mis[", mis, "]"))
+  samples <- coda::as.mcmc.list(lapply(chains, function(c) {
+    m <- c$draws; colnames(m) <- nm
+    hr <- exp(m[, grep("^beta_", nm), drop = FALSE])
+    colnames(hr) <- sub("^beta_", "HR_", colnames(hr))
+    coda::mcmc(cbind(m, hr))
+  }))
+  list(model = "weibull_impute", samples = samples, mis = mis, X = X,
+       acc = t(sapply(chains, `[[`, "acc")))
+}
