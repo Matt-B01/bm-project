@@ -2,7 +2,7 @@
 
 Final project for Bayesian Modelling 2026/27. It is a fully Bayesian analysis of `survival::lung` using Weibull, exponential and log-normal survival models with right censoring. The MCMC samplers are written by hand in R.
 
-## How to reproduce
+## Reproductibility
 
 Run everything from this folder (R 4.6 and Quarto 1.11; no JAGS and no LaTeX needed):
 
