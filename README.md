@@ -27,4 +27,4 @@ If Quarto can't find R, set `QUARTO_R` to the folder that contains `Rscript.exe`
 | `models/*.jags` | equivalent BUGS/JAGS specification of each model (documentation; not run) |
 | `report.qmd` | the written report |
 
-JAGS could not be used on the original machine because Windows Smart App Control blocks its unsigned binaries. That is why the samplers are written in R.
+
