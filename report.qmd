@@ -1,8 +1,8 @@
 ---
 title: "Bayesian parametric survival analysis of the NCCTG advanced lung cancer trial"
-subtitle: "Bayesian Modelling 2026/27, final project"
-author: "Your Name"
-date: today
+subtitle: "Bayesian Modelling 2026/27 project"
+author: "Matteo Bevalot"
+date: 
 format:
   typst:
     toc: true
